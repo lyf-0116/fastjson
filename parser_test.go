@@ -551,41 +551,24 @@ func TestParserParse(t *testing.T) {
 	})
 
 	t.Run("invalid-string-escape", func(t *testing.T) {
-		v, err := p.Parse(`"fo\u"`)
-		if err != nil {
-			t.Fatalf("unexpected error when parsing string")
+		// Parser and Validate must share the same string grammar: malformed
+		// escape sequences and literal control characters are rejected by
+		// both entry points instead of being accepted best-effort.
+		invalidStrings := []string{
+			`"fo\u"`,
+			`"foo\ubarz2134"`,
+			`"fo` + "\x19" + `\u"`,
+			"\"f\x00o\"",
+			`"foo\qw"`,
+			`{"f\x00oo": 3}`,
 		}
-		// Make sure only valid string part remains
-		sb, err := v.StringBytes()
-		if err != nil {
-			t.Fatalf("cannot obtain string: %s", err)
-		}
-		if string(sb) != "fo\\u" {
-			t.Fatalf("unexpected string; got %q; want %q", sb, "fo\\u")
-		}
-
-		v, err = p.Parse(`"foo\ubarz2134"`)
-		if err != nil {
-			t.Fatalf("unexpected error when parsing string")
-		}
-		sb, err = v.StringBytes()
-		if err != nil {
-			t.Fatalf("cannot obtain string: %s", err)
-		}
-		if string(sb) != "foo\\ubarz2134" {
-			t.Fatalf("unexpected string; got %q; want %q", sb, "foo")
-		}
-
-		v, err = p.Parse(`"fo` + "\x19" + `\u"`)
-		if err != nil {
-			t.Fatalf("unexpected error when parsing string")
-		}
-		sb, err = v.StringBytes()
-		if err != nil {
-			t.Fatalf("cannot obtain string: %s", err)
-		}
-		if string(sb) != "fo\x19\\u" {
-			t.Fatalf("unexpected string; got %q; want %q", sb, "fo\x19\\u")
+		for _, s := range invalidStrings {
+			if _, err := p.Parse(s); err == nil {
+				t.Fatalf("Parse accepted invalid string %q", s)
+			}
+			if err := Validate(s); err == nil {
+				t.Fatalf("Validate accepted invalid string %q", s)
+			}
 		}
 	})
 

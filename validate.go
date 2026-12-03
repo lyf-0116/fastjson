@@ -2,8 +2,6 @@ package fastjson
 
 import (
 	"fmt"
-	"strconv"
-	"strings"
 )
 
 // Validate validates JSON s.
@@ -46,15 +44,9 @@ func validateValue(s string) (string, error) {
 		return tail, nil
 	}
 	if s[0] == '"' {
-		sv, tail, err := validateString(s[1:])
+		_, tail, err := validateString(s[1:])
 		if err != nil {
 			return tail, fmt.Errorf("cannot parse string: %s", err)
-		}
-		// Scan the string for control chars.
-		for i := range len(sv) {
-			if sv[i] < 0x20 {
-				return tail, fmt.Errorf("string cannot contain control char 0x%02X", sv[i])
-			}
 		}
 		return tail, nil
 	}
@@ -136,16 +128,9 @@ func validateObject(s string) (string, error) {
 			return s, fmt.Errorf(`cannot find opening '"" for object key`)
 		}
 
-		var key string
-		key, s, err = validateKey(s[1:])
+		_, s, err = validateKey(s[1:])
 		if err != nil {
 			return s, fmt.Errorf("cannot parse object key: %s", err)
-		}
-		// Scan the key for control chars.
-		for i := range len(key) {
-			if key[i] < 0x20 {
-				return s, fmt.Errorf("object key cannot contain control char 0x%02X", key[i])
-			}
 		}
 		s = skipWS(s)
 		if len(s) == 0 || s[0] != ':' {
@@ -177,59 +162,18 @@ func validateObject(s string) (string, error) {
 // validateKey is similar to validateString, but is optimized
 // for typical object keys, which are quite small and have no escape sequences.
 func validateKey(s string) (string, string, error) {
-	for i := range len(s) {
-		if s[i] == '"' {
-			// Fast path - the key doesn't contain escape sequences.
-			return s[:i], s[i+1:], nil
-		}
-		if s[i] == '\\' {
-			// Slow path - the key contains escape sequences.
-			return validateString(s)
-		}
-	}
-	return "", s, fmt.Errorf(`missing closing '"'`)
+	return validateString(s)
 }
 
 func validateString(s string) (string, string, error) {
-	// Try fast path - a string without escape sequences.
-	if n := strings.IndexByte(s, '"'); n >= 0 && strings.IndexByte(s[:n], '\\') < 0 {
-		return s[:n], s[n+1:], nil
-	}
-
-	// Slow path - escape sequences are present.
 	rs, tail, err := parseRawString(s)
 	if err != nil {
 		return rs, tail, err
 	}
-	for {
-		n := strings.IndexByte(rs, '\\')
-		if n < 0 {
-			return rs, tail, nil
-		}
-		n++
-		if n >= len(rs) {
-			return rs, tail, fmt.Errorf("BUG: parseRawString returned invalid string with trailing backslash: %q", rs)
-		}
-		ch := rs[n]
-		rs = rs[n+1:]
-		switch ch {
-		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
-			// Valid escape sequences - see http://json.org/
-			break
-		case 'u':
-			if len(rs) < 4 {
-				return rs, tail, fmt.Errorf(`too short escape sequence: \u%s`, rs)
-			}
-			xs := rs[:4]
-			_, err := strconv.ParseUint(xs, 16, 16)
-			if err != nil {
-				return rs, tail, fmt.Errorf(`invalid escape sequence \u%s: %s`, xs, err)
-			}
-			rs = rs[4:]
-		default:
-			return rs, tail, fmt.Errorf(`unknown escape sequence \%c`, ch)
-		}
+	if err := checkJSONStringContent(rs); err != nil {
+		return rs, tail, err
 	}
+	return rs, tail, nil
 }
 
 func validateNumber(s string) (string, error) {

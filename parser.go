@@ -94,8 +94,43 @@ func skipWSSlow(s string) string {
 }
 
 type kv struct {
+	// k holds the key. For keys parsed from JSON (raw == true) it is the raw
+	// JSON string content with escape sequences intact and must never be
+	// rewritten. For keys supplied through Object.Set (raw == false) it is the
+	// decoded Go string provided by the caller.
 	k string
+
+	// kd caches the decoded form of k for raw parsed keys. It is populated
+	// lazily by decodedKey and is separate from k, so the raw representation
+	// stays available.
+	kd string
+
+	// raw reports whether k is raw JSON string content.
+	raw bool
+
 	v *Value
+}
+
+// decodedKey returns the logical (decoded) key used for lookup and Visit.
+func (kv *kv) decodedKey() string {
+	if !kv.raw {
+		return kv.k
+	}
+	if kv.kd != "" {
+		return kv.kd
+	}
+	if strings.IndexByte(kv.k, '\\') < 0 {
+		// No escape sequences: the raw content equals the decoded key.
+		return kv.k
+	}
+	kv.kd = unescapeJSONString(kv.k)
+	return kv.kd
+}
+
+// equalsKey reports whether the entry key matches the caller-provided key.
+// Caller keys are decoded Go strings, matching the Object.Get/Del/Set contract.
+func (kv *kv) equalsKey(key string) bool {
+	return kv.decodedKey() == key
 }
 
 // MaxDepth is the maximum depth for nested JSON.
@@ -127,6 +162,9 @@ func (c *cache) parseValue(s string, depth int) (*Value, string, error) {
 	if s[0] == '"' {
 		ss, tail, err := parseRawString(s[1:])
 		if err != nil {
+			return nil, tail, fmt.Errorf("cannot parse string: %s", err)
+		}
+		if err := checkJSONStringContent(ss); err != nil {
 			return nil, tail, fmt.Errorf("cannot parse string: %s", err)
 		}
 		v := c.getValue()
@@ -242,6 +280,10 @@ func (c *cache) parseObject(s string, depth int) (*Value, string, error) {
 		if err != nil {
 			return nil, s, fmt.Errorf("cannot parse object key: %s", err)
 		}
+		if err := checkJSONStringContent(kv.k); err != nil {
+			return nil, s, fmt.Errorf("cannot parse object key: %s", err)
+		}
+		kv.raw = true
 		s = skipWS(s)
 		if len(s) == 0 || s[0] != ':' {
 			return nil, s, fmt.Errorf("missing ':' after object key")
@@ -278,9 +320,40 @@ func escapeString(dst []byte, s string) []byte {
 		return dst
 	}
 
-	// Slow path.
-	return strconv.AppendQuote(dst, s)
+	// Slow path - escape every byte that is not allowed verbatim in a JSON
+	// string. strconv.AppendQuote is intentionally not used: it emits Go
+	// escapes such as \x01 and \v, which are not valid JSON escape sequences.
+	dst = append(dst, '"')
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch c {
+		case '"':
+			dst = append(dst, '\\', '"')
+		case '\\':
+			dst = append(dst, '\\', '\\')
+		case '\b':
+			dst = append(dst, '\\', 'b')
+		case '\f':
+			dst = append(dst, '\\', 'f')
+		case '\n':
+			dst = append(dst, '\\', 'n')
+		case '\r':
+			dst = append(dst, '\\', 'r')
+		case '\t':
+			dst = append(dst, '\\', 't')
+		default:
+			if c < 0x20 {
+				dst = append(dst, '\\', 'u', '0', '0', jsonHexDigits[c>>4], jsonHexDigits[c&0x0f])
+			} else {
+				dst = append(dst, c)
+			}
+		}
+	}
+	dst = append(dst, '"')
+	return dst
 }
+
+const jsonHexDigits = "0123456789abcdef"
 
 func hasSpecialChars(s string) bool {
 	if strings.IndexByte(s, '"') >= 0 || strings.IndexByte(s, '\\') >= 0 {
@@ -292,6 +365,123 @@ func hasSpecialChars(s string) bool {
 		}
 	}
 	return false
+}
+
+// checkJSONStringContent validates the raw content of a JSON string, that is
+// the bytes between the opening and the closing quote with all escape
+// sequences left intact. It enforces the same grammar for Parser and Validate:
+// literal control characters (U+0000..U+001F) and unknown or malformed escape
+// sequences are rejected.
+func checkJSONStringContent(raw string) error {
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c < 0x20 {
+			return fmt.Errorf("string cannot contain control char 0x%02X", c)
+		}
+		if c != '\\' {
+			continue
+		}
+		i++
+		if i >= len(raw) {
+			return fmt.Errorf("invalid escape sequence: trailing backslash")
+		}
+		switch raw[i] {
+		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+			// Valid single-char escape.
+		case 'u':
+			if i+4 >= len(raw) {
+				return fmt.Errorf("too short escape sequence: \\u%s", raw[i+1:])
+			}
+			xs := raw[i+1 : i+5]
+			if _, err := strconv.ParseUint(xs, 16, 16); err != nil {
+				return fmt.Errorf("invalid escape sequence \\u%s: %s", xs, err)
+			}
+			i += 4
+		default:
+			return fmt.Errorf("unknown escape sequence \\%c", raw[i])
+		}
+	}
+	return nil
+}
+
+// unescapeJSONString decodes the raw JSON string content s into a Go string.
+// The input must pass checkJSONStringContent. The result is built in a fresh
+// buffer, so the raw token in the parser buffer is never modified and stays
+// available as the reversible representation of the string.
+func unescapeJSONString(s string) string {
+	if strings.IndexByte(s, '\\') < 0 {
+		// Fast path - nothing to unescape.
+		return s
+	}
+	b := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c != '\\' {
+			b = append(b, c)
+			continue
+		}
+		i++
+		if i >= len(s) {
+			b = append(b, '\\')
+			break
+		}
+		switch ch := s[i]; ch {
+		case '"':
+			b = append(b, '"')
+		case '\\':
+			b = append(b, '\\')
+		case '/':
+			b = append(b, '/')
+		case 'b':
+			b = append(b, '\b')
+		case 'f':
+			b = append(b, '\f')
+		case 'n':
+			b = append(b, '\n')
+		case 'r':
+			b = append(b, '\r')
+		case 't':
+			b = append(b, '\t')
+		case 'u':
+			if i+4 >= len(s) {
+				b = append(b, '\\', 'u')
+				b = append(b, s[i+1:]...)
+				continue
+			}
+			xs := s[i+1 : i+5]
+			x, err := strconv.ParseUint(xs, 16, 16)
+			if err != nil {
+				b = append(b, '\\', 'u')
+				b = append(b, xs...)
+				i += 4
+				continue
+			}
+			i += 4
+			r := rune(x)
+			if !utf16.IsSurrogate(r) {
+				b = append(b, string(r)...)
+				continue
+			}
+			// Surrogate pair: \uD800-\uDBFF followed by \uDC00-\uDFFF.
+			if i+6 >= len(s) || s[i+1] != '\\' || s[i+2] != 'u' {
+				b = append(b, '\\', 'u')
+				b = append(b, xs...)
+				continue
+			}
+			xs2 := s[i+3 : i+7]
+			x2, err := strconv.ParseUint(xs2, 16, 16)
+			if err != nil {
+				b = append(b, '\\', 'u')
+				b = append(b, xs...)
+				continue
+			}
+			b = append(b, string(utf16.DecodeRune(r, rune(x2)))...)
+			i += 6
+		default:
+			b = append(b, '\\', ch)
+		}
+	}
+	return b2s(b)
 }
 
 func unescapeStringBestEffort(s string) string {
@@ -453,16 +643,13 @@ func parseRawNumber(s string) (string, string, error) {
 // Object cannot be used from concurrent goroutines.
 // Use per-goroutine parsers or ParserPool instead.
 type Object struct {
-	kvs           []kv
-	keysUnescaped bool
+	kvs []kv
 }
 
 func (o *Object) reset() {
 	// o.kvs entries can point to external byte slices. Clear these references, so GC could free memory.
 	clear(o.kvs)
 	o.kvs = o.kvs[:0]
-
-	o.keysUnescaped = false
 }
 
 // MarshalTo appends marshaled o to dst and returns the result.
@@ -471,12 +658,14 @@ func (o *Object) MarshalTo(dst []byte) []byte {
 	kvs := o.kvs
 	for i := range kvs {
 		kv := &kvs[i]
-		if o.keysUnescaped {
-			dst = escapeString(dst, kv.k)
-		} else {
+		if kv.raw {
+			// Parsed key: k is already valid JSON string content.
 			dst = append(dst, '"')
 			dst = append(dst, kv.k...)
 			dst = append(dst, '"')
+		} else {
+			// Key added via Set: k is a decoded Go string that needs escaping.
+			dst = escapeString(dst, kv.k)
 		}
 		dst = append(dst, ':')
 		dst = kv.v.MarshalTo(dst)
@@ -508,18 +697,6 @@ func (o *Object) getKV() *kv {
 	return &o.kvs[len(o.kvs)-1]
 }
 
-func (o *Object) unescapeKeys() {
-	if o.keysUnescaped {
-		return
-	}
-	kvs := o.kvs
-	for i := range kvs {
-		kv := &kvs[i]
-		kv.k = unescapeStringBestEffort(kv.k)
-	}
-	o.keysUnescaped = true
-}
-
 // Len returns the number of items in the o.
 func (o *Object) Len() int {
 	return len(o.kvs)
@@ -531,26 +708,11 @@ func (o *Object) Len() int {
 //
 // The returned value is valid until Parse is called on the Parser returned o.
 func (o *Object) Get(key string) *Value {
-	if !o.keysUnescaped && strings.IndexByte(key, '\\') < 0 {
-		// Fast path - try searching for the key without object keys unescaping.
-		kvs := o.kvs
-		for i := range kvs {
-			kv := &kvs[i]
-			if kv.k == key {
-				return kv.v
-			}
-		}
+	if o == nil {
+		return nil
 	}
-
-	// Slow path - unescape object keys.
-	o.unescapeKeys()
-
-	kvs := o.kvs
-	for i := range kvs {
-		kv := &kvs[i]
-		if kv.k == key {
-			return kv.v
-		}
+	if i := o.findKV(key); i >= 0 {
+		return o.kvs[i].v
 	}
 	return nil
 }
@@ -564,12 +726,10 @@ func (o *Object) Visit(f func(key []byte, v *Value)) {
 		return
 	}
 
-	o.unescapeKeys()
-
 	kvs := o.kvs
 	for i := range kvs {
 		kv := &kvs[i]
-		f(s2b(kv.k), kv.v)
+		f(s2b(kv.decodedKey()), kv.v)
 	}
 }
 
@@ -583,7 +743,13 @@ type Value struct {
 	o Object
 	a []*Value
 	s string
-	t Type
+	// ds caches the decoded Go string for a typeRawString value. The raw
+	// JSON content stays in s and is never overwritten, so the original
+	// representation remains available.
+	ds string
+	// decoded reports whether ds holds the decoded value.
+	decoded bool
+	t       Type
 }
 
 func (v *Value) reset() {
@@ -593,13 +759,41 @@ func (v *Value) reset() {
 	v.a = v.a[:0]
 
 	v.s = ""
+	v.ds = ""
+	v.decoded = false
 	v.t = 0
+}
+
+// decodeString returns the Go string value represented by a JSON string.
+// Parsed strings keep their raw escaped token in s; decoding runs at most
+// once into the separate ds cache and never rewrites s or the parser buffer.
+func (v *Value) decodeString() string {
+	if v.t != typeRawString {
+		return v.s
+	}
+	if v.decoded {
+		return v.ds
+	}
+	v.decoded = true
+	if strings.IndexByte(v.s, '\\') < 0 {
+		v.ds = v.s
+	} else {
+		v.ds = unescapeJSONString(v.s)
+	}
+	return v.ds
 }
 
 // MarshalTo appends marshaled v to dst and returns the result.
 func (v *Value) MarshalTo(dst []byte) []byte {
 	switch v.t {
 	case typeRawString:
+		if v.decoded {
+			// Decoding has completed: re-encode the Go string with the
+			// JSON-correct escaper.
+			return escapeString(dst, v.ds)
+		}
+		// The raw token is already valid JSON because parsing enforces the
+		// same grammar as Validate; copy it verbatim without modifying v.
 		dst = append(dst, '"')
 		dst = append(dst, v.s...)
 		dst = append(dst, '"')
@@ -701,8 +895,10 @@ func (t Type) String() string {
 // Type returns the type of the v.
 func (v *Value) Type() Type {
 	if v.t == typeRawString {
-		v.s = unescapeStringBestEffort(v.s)
-		v.t = TypeString
+		// Complete decoding once into the separate cache; the raw token in
+		// v.s stays untouched and the internal type tag is not rewritten.
+		v.decodeString()
+		return TypeString
 	}
 	return v.t
 }
@@ -862,7 +1058,7 @@ func (v *Value) GetStringBytes(keys ...string) []byte {
 	if v == nil || v.Type() != TypeString {
 		return nil
 	}
-	return s2b(v.s)
+	return s2b(v.decodeString())
 }
 
 // GetBool returns bool value by the given keys path.
@@ -911,7 +1107,7 @@ func (v *Value) StringBytes() ([]byte, error) {
 	if v.Type() != TypeString {
 		return nil, fmt.Errorf("value doesn't contain string; it contains %s", v.Type())
 	}
-	return s2b(v.s), nil
+	return s2b(v.decodeString()), nil
 }
 
 // Float64 returns the underlying JSON number for the v.
