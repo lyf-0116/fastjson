@@ -78,6 +78,84 @@ Accessing multiple fields with error handling:
 See also [examples](https://godoc.org/github.com/valyala/fastjson#pkg-examples).
 
 
+## Batch path extraction
+
+When a pipeline extracts many fields from every log line, compiling the field
+paths once and evaluating all of them against one parsed `Value` avoids
+re-parsing the document per field and shares common path prefixes.
+
+[`ParsePath`](https://godoc.org/github.com/valyala/fastjson#ParsePath) parses
+textual path expressions into the segment sequences accepted by
+[`Value.Get`](https://godoc.org/github.com/valyala/fastjson#Value.Get). In
+addition to dot-separated keys and decimal array indexes it supports bracket
+notation for keys containing dots, brackets, spaces, quotes or backslashes,
+with JSON-style escape decoding:
+
+```go
+segments, err := fastjson.ParsePath(`meta["x-trace-id"]`)
+// segments == []string{"meta", "x-trace-id"}
+```
+
+Compile the path set once with `NewPathBatch` (or `MustNewPathBatch` for
+known-good static paths) and reuse it across documents. `PathExtractor` reuses
+the result slice and keeps the hot loop allocation-free:
+
+```go
+paths := []string{
+    "ts",
+    "level",
+    "service",
+    "request.method",
+    "request.path",
+    "request.user.name",
+    "events[0].type",
+    "tags[1]",
+    `meta["x-trace-id"]`,
+    `labels["a.b/c d"]`,
+}
+batch := fastjson.MustNewPathBatch(paths)
+
+var p fastjson.Parser
+extractor := fastjson.NewPathExtractor(batch)
+for _, line := range logs {
+    v, err := p.ParseBytes(line)
+    if err != nil {
+        // Handle an invalid log line.
+        continue
+    }
+    values := extractor.Extract(v)
+    // values[i] is exactly v.Get(batch.Segments(i)...)
+    ts := values[0].GetStringBytes()
+    traceID := values[8].GetStringBytes()
+    _ = ts
+    _ = traceID
+}
+```
+
+Every batch result has the same resolution semantics as the existing
+`Value.Get` for the same segments: a non-nil `*Value` when the whole path
+exists and nil when any layer is missing. In particular, a missing middle
+layer of a twenty-level path returns nil instead of the parent value; a
+present JSON `null` still resolves to a non-nil `TypeNull` value, so callers
+can distinguish "field absent" from "field is null" exactly as with `Get`.
+The `Value.Get(keys ...string)` signature and return types are unchanged.
+
+`PathBatch.Get` returns a fresh slice aligned with the input paths;
+`PathBatch.GetInto` reuses a caller-provided slice, and `Value.GetPaths` is a
+one-shot convenience that also reports malformed path expressions.
+
+The executable acceptance gate in `pathbatch_gate_test.go` processes 100,000
+logs with ten paths and makes the task limits participate in pass/fail: zero
+differences against per-path `Get`, the time ratio against the per-path
+single-call baseline (0.60 target, 0.70 accepted concession) and the 4 KiB
+per-log batch working-memory bound.
+
+```bash
+go test -run TestPathBatchAcceptance100k -v .
+go test -bench 'BenchmarkPath' -benchmem .
+```
+
+
 ## Security
 
   * `fastjson` shouldn't crash or panic when parsing input strings specially crafted

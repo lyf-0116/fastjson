@@ -727,22 +727,32 @@ func (v *Value) Get(keys ...string) *Value {
 		return nil
 	}
 	for _, key := range keys {
-		if v.t == TypeObject {
-			v = v.o.Get(key)
-			if v == nil {
-				return nil
-			}
-		} else if v.t == TypeArray {
-			n, err := strconv.Atoi(key)
-			if err != nil || n < 0 || n >= len(v.a) {
-				return nil
-			}
-			v = v.a[n]
-		} else {
+		v = v.getChild(key)
+		if v == nil {
 			return nil
 		}
 	}
 	return v
+}
+
+// getChild resolves a single path segment against v using exactly the same
+// rules as Get. It returns nil when the segment cannot be resolved.
+func (v *Value) getChild(key string) *Value {
+	if v == nil {
+		return nil
+	}
+	switch v.t {
+	case TypeObject:
+		return v.o.Get(key)
+	case TypeArray:
+		n, err := strconv.Atoi(key)
+		if err != nil || n < 0 || n >= len(v.a) {
+			return nil
+		}
+		return v.a[n]
+	default:
+		return nil
+	}
 }
 
 // GetObject returns object value by the given keys path.
